@@ -891,6 +891,69 @@ def agreement_values(q, totals, a, rows):
     return material, paid_material, paid_install, pending, gain, final, net_install, schedule
 
 
+def energy_monthly(monthly):
+    labels = "jan fev mar abr mai jun jul ago set out nov dez".split()
+    months = list(monthly)
+    values = [float(row["sales"]) for row in monthly.values()]
+    gains = [None if row["pending"] else float(row["profit"]) for row in monthly.values()]
+    points = values + [v for v in gains if v is not None] + [0]
+    low, high = min(points), max(points)
+    if high == low:
+        high = low + 1
+    width = max(540, 88 + 52 * len(months))
+    def y(value):
+        return 165 - (value-low)/(high-low)*140
+    def x(index):
+        return 77 + (width-104)*(index+.5)/max(1,len(months))
+    markup = []
+    for j in range(4):
+        tick = low + (high-low)*j/3
+        height = y(tick)
+        label = f"{tick:,.0f}".replace(",", ".") if high-low>=3 else money(tick)
+        markup.append(f'<line class="sx-chart-grid" x1="70" x2="{width-8}" y1="{height}" y2="{height}"/><text class="sx-chart-axis" x="62" y="{height+4}" text-anchor="end">{label} €</text>')
+    for i, month in enumerate(months):
+        name = labels[int(month[-2:])-1] + "/" + month[2:4]
+        markup.append(f'<text class="sx-chart-axis" x="{x(i)}" y="192" text-anchor="middle">{name}</text>')
+        for val, offset, color, title in [(values[i],-10,"url(#sx-energy-bar)","Vendas"),(gains[i],10,"#ff5198","Ganho")]:
+            if val is None:
+                markup.append(f'<text x="{x(i)+offset}" y="{y(0)-4}" fill="#bac2d5" text-anchor="middle"><title>Ganho por apurar · {name}</title>–</text>')
+                continue
+            markup.append(f'<rect x="{x(i)+offset-8}" y="{min(y(0),y(val))}" width="16" height="{max(1,abs(y(0)-y(val)))}" rx="4" fill="{color}"><title>{name} · {title} · {money_eur(val)}</title></rect>')
+    svg = f'<svg role="img" aria-label="Vendas e ganho por mês" viewBox="0 0 {width} 204" style="width:100%;min-width:{max(340,48*len(months))}px"><defs><linearGradient id="sx-energy-bar" x2="0" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#ffad39"/><stop offset="1" stop-color="#ff7148"/></linearGradient></defs>{"".join(markup)}</svg>'
+    body = svg if months else '<p class="sx-chart-caption">Sem vendas no período.</p>'
+    note = 'Traço · ganho por apurar' if None in gains else ''
+    st.markdown(f'<section class="sx-chart-card"><div class="sx-chart-heading">Vendas e ganho comercial por mês</div><div class="sx-chart-legend" style="margin:12px 0 20px"><i class="sx-legend-dot" style="--legend:#ff9938"></i> Vendas <i class="sx-legend-dot" style="--legend:#ff5198;margin-left:10px"></i> Ganho</div><div style="overflow-x:auto">{body}</div><div class="sx-chart-note">{note}</div></section>', unsafe_allow_html=True)
+
+
+def energy_origin(equipment, labour, pending):
+    total = equipment + labour
+    parts = [("Equipamentos", equipment, "#ff9638"), ("Mão de obra", labour, "#ff4288")]
+    rows = []
+    for name,value,color in parts:
+        rows.append(f'<div class="sx-donut-item"><span class="sx-donut-label"><i class="sx-legend-dot" style="--legend:{color}"></i>{name}</span><strong>{money_eur(value)}</strong></div>')
+    ring = ""
+    if min(equipment, labour) >= 0:
+        share = float(equipment/total)*100 if total else 0
+        fill = f"conic-gradient(#ff9638 0 {share}%,#ff4288 {share}% 100%)" if total else "#333b50"
+        ring = f'<div aria-hidden="true" style="width:84px;height:84px;border-radius:50%;background:{fill};display:grid;place-items:center"><i style="width:65px;height:65px;background:#181e30;border-radius:50%"></i></div>'
+    caption = "Apurado até agora" if pending else "Total do período"
+    st.markdown(f'<section class="sx-chart-card"><div class="sx-chart-head"><div class="sx-chart-heading">Origem do ganho apurado</div><i class="sx-chart-accent"></i></div><div style="display:flex;gap:20px;align-items:center;padding:28px 0">{ring}<div><div class="sx-chart-caption">{caption}</div><strong style="font-size:1.45rem">{money_eur(total)}</strong></div></div><div class="sx-donut-legend">{"".join(rows)}</div></section>',unsafe_allow_html=True)
+
+
+def confirm_instalment(qid, revision, amount, prefix, widget):
+    if not st.session_state.get(widget):
+        return
+    try:
+        payments_db.rpc("solarx_history_action", {
+            "p_id": qid, "p_revision": revision, "p_action": "instalment",
+            "p_data": {"amount": str(amount), "date": st.session_state[prefix+"date"].isoformat(),
+                       "method": st.session_state[prefix+"method"]}
+        }).execute()
+    except Exception as exc:
+        st.session_state[widget] = False
+        st.session_state[f"inst_error_{qid}"] = str(exc)
+
+
 def history_finance(q, totals, agreement, rows):
     qid = q["id"]
     revision = agreement.get("revision", 0)
@@ -951,9 +1014,28 @@ def history_finance(q, totals, agreement, rows):
         if final is not None:
             st.write("Preço final acordado", money_eur(final))
             st.caption(f"Base {money_eur(net_install)} · IVA {money_eur(final-net_install)}")
-            for index, (day, charge, credit) in enumerate(schedule, 1):
-                st.write(f"Parcela {index} · {datetime.fromisoformat(str(day)).strftime('%d/%m/%Y')} · {money_eur(charge)}")
-                st.caption(f"Recebido {money_eur(credit)} · Por receber {money_eur(charge-credit)}")
+            prefix = key+"inst_receipt_"
+            error = st.session_state.pop(f"inst_error_{qid}", None)
+            if error:
+                st.error("Não foi possível confirmar o recebimento. " + error)
+            can_pay = bool(unpaid and not pending and (agreement.get("closed_on") or material == 0) and q.get("status") != "rejeitado")
+            options = st.container()
+            next_index = next((i for i, (_, charge, credit) in enumerate(schedule) if charge > credit), None)
+            for i, (day, charge, credit) in enumerate(schedule):
+                done = credit >= charge
+                widget = prefix + str(i)
+                due = datetime.fromisoformat(str(day)).strftime("%d/%m/%Y")
+                label = f"{i+1}.ª parcela · {due} · {money_eur(charge)}"
+                if credit and not done:
+                    label += f" · faltam {money_eur(charge-credit)}"
+                st.checkbox(label, value=done, disabled=not can_pay or i != next_index,
+                            key=widget, on_change=confirm_instalment,
+                            args=(qid, revision, charge-credit, prefix, widget))
+            if can_pay:
+                with options.expander("Data e método do recebimento"):
+                    st.date_input("Recebido em", today, max_value=today, key=prefix+"date")
+                    st.selectbox("Método",list(PAYMENT_LABELS),index=list(PAYMENT_LABELS).index("outro"),
+                                 format_func=PAYMENT_LABELS.get,key=prefix+"method")
         with st.expander("Combinar instalação", expanded=final is None):
             with st.form(key+"plan"):
                 total = st.number_input("Preço final a pagar pelo cliente (€)", min_value=0., value=float(final if final is not None else totals["net"]-totals["equipment_net"]+totals["install_iva"]), step=0.01)
@@ -971,8 +1053,6 @@ def history_finance(q, totals, agreement, rows):
                         st.error(f"O preço final deve cobrir os {money_eur(paid_inst)} já recebidos pela instalação.")
                     else:
                         save("plan", total=str(cents(total)), rate=str(D(rate)/100), basis=basis, first=date1.isoformat(), last=date2.isoformat() if split!="Integral" else None)
-        if unpaid and not pending and (agreement.get("closed_on") or material==0):
-            collect("instalment", "Marcar parcela como recebida", unpaid[0][1])
     if rows:
         with st.expander("Movimentos recebidos", expanded=bool(pending)):
             for r in sorted(rows, key=lambda r:(str(r["received_at"]),r["id"])):
@@ -1061,41 +1141,9 @@ def render_dashboard():
             st.caption(f"{pending} proposta(s) com fechamento, custo ou acordo de instalação por completar no Histórico.")
         left, right = st.columns([1.6, 1])
         with left:
-            st.markdown("#### Vendas e ganho comercial por mês")
-            rows = []
-            for month, row in monthly.items():
-                for label, value in [("Vendas", row["sales"]), ("Ganho", None if row["pending"] else row["profit"])]:
-                    rows.append({"Mês": month, "Indicador": label, "Valor": float(value) if value is not None else None,
-                                 "Montante": money_eur(value) if value is not None else "Por apurar"})
-            if rows:
-                st.vega_lite_chart(pd.DataFrame(rows), {
-                    "height": 225, "mark": {"type": "bar", "cornerRadiusEnd": 3},
-                    "encoding": {"x": {"field": "Mês", "type": "ordinal", "title": None},
-                                 "xOffset": {"field": "Indicador", "type": "nominal"},
-                                 "y": {"field": "Valor", "type": "quantitative", "title": "€"},
-                                 "color": {"field": "Indicador", "type": "nominal", "scale": {"domain": ["Vendas", "Ganho"], "range": ["#ff913d", "#45d8ac"]}},
-                                 "tooltip": [{"field": field, "type": "nominal"} for field in ("Mês", "Indicador", "Montante")]}},
-                    use_container_width=True)
-                incomplete = [m for m, row in monthly.items() if row["pending"]]
-                if incomplete:
-                    st.caption( "Ganho por apurar em " + ", ".join(incomplete) + ".")
-            else:
-                st.caption("Sem vendas aprovadas no período.")
+            energy_monthly(monthly)
         with right:
-            st.markdown("#### Origem do ganho apurado")
-            origin = []
-            for label, value in [("Equipamentos", equipment), ("Mão de obra", labour)]:
-                origin.append({"Origem": label, "Valor": float(value) if value is not None else None,
-                               "Montante": money_eur(value) if value is not None else "Por apurar"})
-            st.vega_lite_chart(pd.DataFrame(origin), {
-                "height": 110, "encoding": {"y": {"field": "Origem", "type": "nominal", "title": None}},
-                "layer": [
-                    {"mark": {"type": "bar", "color": "#ff913d", "size": 16}, "encoding": {
-                        "x": {"field": "Valor", "type": "quantitative", "title": "€"},
-                        "tooltip": [{"field": "Montante", "type": "nominal"}]}},
-                ]}, use_container_width=True)
-            for part in origin:
-                st.caption(f"{part['Origem']} · {part['Montante']}")
+            energy_origin(equipment, labour, pending)
         st.markdown("#### Pagamentos")
         paid_by_quote = {}
         received = Decimal(0)
