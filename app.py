@@ -245,7 +245,7 @@ def sale_price(cost, margin=MARGEM_EQUIP):
 
 # ESTADOS COMERCIAIS E REGRAS FINANCEIRAS
 STATUS_LABELS = {
-    "em_analise": "Em análise", "aprovado": "Fechado",
+    "em_analise": "Em análise", "aprovado": "Aprovado",
     "rejeitado": "Rejeitado", "instalado": "Instalado",
 }
 PAYMENT_LABELS = {"transferencia": "Transferência", "numerario": "Numerário", "outro": "Outro"}
@@ -954,6 +954,36 @@ def confirm_instalment(qid, revision, amount, prefix, widget):
         st.session_state[f"inst_error_{qid}"] = str(exc)
 
 
+def quote_status_control(q, agreement):
+    current = q.get("status") or "em_analise"
+    options = ["em_analise", "aprovado", "instalado", "rejeitado"]
+    prefix = f"sx_situacao_{q['id']}_{current}"
+    target = st.radio("Situação do orçamento", options, index=options.index(current) if current in options else None,
+                      format_func=STATUS_LABELS.get, horizontal=True, key=prefix)
+    installed_at = dttm(q.get("installed_at"))
+    day = None
+    if target == "instalado":
+        today = datetime.now().date()
+        day = st.date_input("Data da instalação", value=installed_at.date() if installed_at else today,
+                            max_value=today, key=prefix+"_dia")
+    changed = target != current or (day is not None and (not installed_at or day != installed_at.date()))
+    if st.button("Guardar situação", key=prefix+"_guardar", disabled=not target or not changed):
+        try:
+            update = {"status": target, "installed_at": day.isoformat() if day else None}
+            result = supabase.table("quotes").update(update).eq("id", q["id"]).eq("status",current).execute()
+            if not result.data:
+                raise ValueError("A situação foi alterada noutra sessão. Recarregue a página.")
+        except Exception as exc:
+            st.error("Não foi possível guardar a situação. " + str(exc))
+        else:
+            st.rerun()
+    if agreement.get("closed_on"):
+        closed = datetime.fromisoformat(str(agreement["closed_on"])).strftime("%d/%m/%Y")
+        st.caption(f"Material recebido · Fechamento financeiro em {closed}")
+    elif target == "aprovado":
+        st.caption("O fechamento financeiro ocorre ao confirmar o recebimento integral do material.")
+
+
 def history_finance(q, totals, agreement, rows):
     qid = q["id"]
     revision = agreement.get("revision", 0)
@@ -1102,7 +1132,10 @@ def render_dashboard():
         month = report_month(value)
         return bool(month and (not periods[period] or month in months))
 
-    active = [q for q in quotes if q.get("status") in ("aprovado", "instalado")]
+    # Fechamentos confirmados continuam no histórico financeiro mesmo após uma
+    # alteração comercial. Propostas antigas conservam a regra de aprovação datada.
+    active = [q for q in quotes if agreements.get(q["id"], {}).get("closed_on")
+              or (q.get("approved_at") and q.get("status") in ("aprovado", "instalado"))]
     approved = [q for q in active if in_period(q.get("approved_at"))]
     if not periods[period]:
         months = sorted({report_month(q["approved_at"]) for q in approved})
@@ -1172,7 +1205,7 @@ def render_dashboard():
             st.write("IVA das vendas aprovadas", money_eur(iva))
             billed = sum((cents(q.get("total")) for q in quotes if in_period(q.get("invoiced_at"))), Decimal(0))
             st.write("Faturado no período", money_eur(billed))
-            installed = [q for q in active if q.get("status") == "instalado" and in_period(q.get("installed_at"))]
+            installed = [q for q in quotes if q.get("status") == "instalado" and in_period(q.get("installed_at"))]
             kwp = sum((quote_totals(q, items_by_quote.get(q["id"], []))["kwp"] for q in installed), Decimal(0))
             st.write("Potência instalada no período", f"{money(kwp)} kWp")
             st.write("Clientes cadastrados · total", len(clients))
@@ -1963,27 +1996,9 @@ if page == "Histórico e Requisições":
                 continue
             totals=quote_totals(q,quote_items)
             agreement = agreements.get(qid, {})
+            quote_status_control(q, agreement)
             history_finance(q, totals, agreement, receipts.get(qid, []))
             st.caption(f"Orçamento original · {money_eur(q.get('total'))} · {totals['kwp']:.2f} kWp")
-            if qstatus == "aprovado" and agreement.get("closed_on"):
-                with st.form(f"install_{qid}"):
-                    installed_day = st.date_input("Data de conclusão da instalação", max_value=datetime.now().date())
-                    if st.form_submit_button("Marcar como instalado"):
-                        try:
-                            result = supabase.table("quotes").update({"status":"instalado","installed_at":installed_day.isoformat()}).eq("id",qid).eq("status","aprovado").execute()
-                            if not result.data:
-                                raise ValueError("Estado alterado. Atualize a página.")
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(str(exc))
-            elif qstatus in ("em_analise","rejeitado"):
-                target = "em_analise" if qstatus=="rejeitado" else "rejeitado"
-                if st.button("Reabrir proposta" if qstatus=="rejeitado" else "Marcar como rejeitada", key=f"reject_{qid}"):
-                    try:
-                        supabase.table("quotes").update({"status":target}).eq("id",qid).eq("status",qstatus).execute()
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
             st.markdown("**Faturação e custos**")
             with st.form(f"sx_invoice_form_{qid}"):
                 inv_number=st.text_input("Número da fatura (se emitida)",value=q.get("invoice_number") or "",key=f"sx_invoice_nr_{qid}")
