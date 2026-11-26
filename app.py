@@ -245,7 +245,7 @@ def sale_price(cost, margin=MARGEM_EQUIP):
 
 # ESTADOS COMERCIAIS E REGRAS FINANCEIRAS
 STATUS_LABELS = {
-    "em_analise": "Em análise", "aprovado": "Aprovado",
+    "em_analise": "Em análise", "aprovado": "Fechado",
     "rejeitado": "Rejeitado", "instalado": "Instalado",
 }
 PAYMENT_LABELS = {"transferencia": "Transferência", "numerario": "Numerário", "outro": "Outro"}
@@ -364,7 +364,7 @@ def get_all_items():
 
 def quote_payments():
     try:
-        return fetch_all("quote_payments", "id,quote_id,amount,received_at,method,note", "id", client=payments_db)
+        return fetch_all("quote_payments", "id,quote_id,amount,material_amount,received_at,method,note", "id", client=payments_db)
     except Exception:
         return None
 
@@ -872,16 +872,126 @@ def status_donut_card(state_counts):
     st.markdown(markup,unsafe_allow_html=True)
 
 
-def equipment_profit(items, totals, estimate=False):
-    cost = Decimal("0")
-    for item in items:
-        unit_cost = item.get("cost_unit")
-        if unit_cost is None:
-            if not estimate or item.get("unit_price") is None:
-                return None
-            unit_cost = cents(D(item["unit_price"]) / Decimal("1.15"))
-        cost += D(unit_cost) * D(item.get("qty"))
-    return cents(totals["equipment_net"] - cost)
+def agreement_values(q, totals, a, rows):
+    material = cents(a.get("material_total") if a.get("material_total") is not None
+                     else totals["equipment_net"] + totals["equipment_iva"])
+    paid_material = sum((cents(r["material_amount"]) for r in rows if r.get("material_amount") is not None), Decimal(0))
+    paid_install = sum((cents(r["amount"]) - cents(r["material_amount"]) for r in rows
+                        if r.get("material_amount") is not None), Decimal(0))
+    pending = [r for r in rows if r.get("material_amount") is None]
+    final = None if a.get("install_total") is None else cents(a["install_total"])
+    gain = None if not a.get("closed_on") or a.get("supplier_total") is None else material - cents(a["supplier_total"])
+    schedule = []
+    if final is not None:
+        first = cents(final / 2) if a.get("due_last") else final
+        schedule.append((a["due_first"], first, min(first, paid_install)))
+        if a.get("due_last"):
+            schedule.append((a["due_last"], final-first, max(Decimal(0), paid_install-first)))
+    net_install = None if final is None else cents(final / (1 + D(a["tax_rate"])))
+    return material, paid_material, paid_install, pending, gain, final, net_install, schedule
+
+
+def history_finance(q, totals, agreement, rows):
+    qid = q["id"]
+    revision = agreement.get("revision", 0)
+    key = f"agreement_{qid}_{revision}"
+    material, paid_mat, paid_inst, pending, gain, final, net_install, schedule = agreement_values(q, totals, agreement, rows)
+    today = datetime.now().date()
+
+    def save(action, **fields):
+        try:
+            payments_db.rpc("solarx_history_action", {
+                "p_id": qid, "p_revision": revision, "p_action": action, "p_data": fields
+            }).execute()
+        except Exception as exc:
+            st.error("Não foi possível guardar. " + str(exc))
+            return
+        st.rerun()
+
+    def collect(action, title, amount):
+        with st.form(key + action):
+            date = st.date_input("Data do recebimento", today, max_value=today, key=key+action+"date")
+            method = st.selectbox("Método", list(PAYMENT_LABELS), format_func=PAYMENT_LABELS.get, key=key+action+"method")
+            submit = st.form_submit_button(title + " · " + money_eur(amount))
+        if submit:
+            save(action, amount=str(amount), date=date.isoformat(), method=method)
+
+    unpaid = [(day, charge-credit) for day, charge, credit in schedule if charge>credit]
+    if pending:
+        st.info("Distribua os recebimentos antigos abaixo para apurar o saldo por categoria.")
+    elif final is not None:
+        st.metric("Saldo a receber", money_eur(material-paid_mat+final-paid_inst))
+        if unpaid:
+            st.caption(f"Próxima parcela de instalação · {money_eur(unpaid[0][1])} · {datetime.fromisoformat(str(unpaid[0][0])).strftime('%d/%m/%Y')}")
+    else:
+        st.caption("Instalação por combinar · saldo final por apurar.")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("#### Equipamentos")
+        st.write("Material com IVA", money_eur(material))
+        st.write("Recebido para material", money_eur(paid_mat))
+        st.caption("Recebido pelo material menos o custo total do fornecedor.")
+        st.metric("Ganho nos equipamentos", "Por apurar" if gain is None else money_eur(gain))
+        with st.form(key+"cost"):
+            raw = st.text_input("Custo real total do fornecedor (€)", value=money(agreement["supplier_total"]) if agreement.get("supplier_total") is not None else "",
+                                placeholder="3.608,42")
+            if st.form_submit_button("Guardar custo"):
+                try:
+                    value = Decimal(raw.strip().replace(".", "").replace(",", ".") if "," in raw else raw.strip())
+                    if not value.is_finite() or value < 0:
+                        raise ValueError()
+                except (ValueError, InvalidOperation):
+                    st.error("Indique um custo válido, por exemplo 3.608,42.")
+                else:
+                    save("cost", cost=str(cents(value)))
+        if material>paid_mat and not pending and q.get("status") != "rejeitado":
+            collect("material", "Receber material e fechar orçamento", material-paid_mat)
+    with right:
+        st.markdown("#### Instalação")
+        if final is not None:
+            st.write("Preço final acordado", money_eur(final))
+            st.caption(f"Base {money_eur(net_install)} · IVA {money_eur(final-net_install)}")
+            for index, (day, charge, credit) in enumerate(schedule, 1):
+                st.write(f"Parcela {index} · {datetime.fromisoformat(str(day)).strftime('%d/%m/%Y')} · {money_eur(charge)}")
+                st.caption(f"Recebido {money_eur(credit)} · Por receber {money_eur(charge-credit)}")
+        with st.expander("Combinar instalação", expanded=final is None):
+            with st.form(key+"plan"):
+                total = st.number_input("Preço final a pagar pelo cliente (€)", min_value=0., value=float(final if final is not None else totals["net"]-totals["equipment_net"]+totals["install_iva"]), step=0.01)
+                rate = st.number_input("Taxa de IVA incluída (%)", min_value=0., max_value=100., value=float(D(agreement["tax_rate"] if agreement.get("tax_rate") is not None else q.get("installation_iva_rate", 0.23))*100))
+                basis = st.text_input("Fundamento fiscal quando a taxa é zero", value=agreement.get("tax_basis") or q.get("installation_tax_basis") or "")
+                split = st.radio("Plano", ["Integral","50% + 50%"], index=int(bool(agreement.get("due_last"))), horizontal=True)
+                date1 = st.date_input("Primeiro vencimento", value=datetime.fromisoformat(agreement["due_first"]).date() if agreement.get("due_first") else today)
+                date2 = st.date_input("Segundo vencimento (plano 50% + 50%)", value=datetime.fromisoformat(agreement["due_last"]).date() if agreement.get("due_last") else max(date1,today))
+                if st.form_submit_button("Guardar acordo"):
+                    save("plan", total=str(cents(total)), rate=str(D(rate)/100), basis=basis, first=date1.isoformat(), last=date2.isoformat() if split!="Integral" else None)
+        if unpaid and not pending and (agreement.get("closed_on") or material==0):
+            collect("instalment", "Marcar parcela como recebida", unpaid[0][1])
+    if rows:
+        with st.expander("Movimentos recebidos", expanded=bool(pending)):
+            for r in sorted(rows, key=lambda r:(str(r["received_at"]),r["id"])):
+                pid = r["id"]
+                st.write(f"#{pid} · {r['received_at']} · {money_eur(r['amount'])} · {PAYMENT_LABELS.get(r['method'],r['method'])}")
+                if r.get("note"):
+                    st.caption(r["note"])
+                if r.get("material_amount") is None:
+                    with st.form(f"{key}_allocate_{pid}"):
+                        part = st.number_input("Parte deste recebimento referente a material (€)", min_value=0., max_value=float(r["amount"]), step=0.01)
+                        st.caption("O restante é atribuído à instalação. A distribuição conserva o valor já lançado no caixa.")
+                        if st.form_submit_button("Confirmar distribuição"):
+                            save("allocate", payment=pid, material=str(cents(part)))
+                else:
+                    st.caption(f"Material {money_eur(r['material_amount'])} · Instalação {money_eur(cents(r['amount'])-cents(r['material_amount']))}")
+            with st.form(key+"remove"):
+                chosen = st.selectbox("Corrigir lançamento indevido", [r["id"] for r in rows], format_func=lambda p:f"Registo #{p}")
+                ack = st.checkbox("Confirmo a eliminação deste recebimento e o recálculo do saldo")
+                if st.form_submit_button("Eliminar lançamento") and ack:
+                    save("remove", payment=chosen)
+
+
+def load_agreements():
+    if not SERVER_KEY:
+        raise RuntimeError("Configure SUPABASE_SERVICE_ROLE_KEY nos Secrets do Streamlit para consultar o Histórico financeiro.")
+    return {row["quote_id"]: row for row in fetch_all("solarx_agreements", "*", "quote_id", client=payments_db)}
 
 
 def render_dashboard():
@@ -891,6 +1001,7 @@ def render_dashboard():
         items_by_quote = {}
         for item in get_all_items():
             items_by_quote.setdefault(item["quote_id"], []).append(item)
+        agreements = load_agreements()
         payments = quote_payments()
         clients = fetch_all("clients", "id", "id")
     except Exception as exc:
@@ -908,61 +1019,45 @@ def render_dashboard():
     approved = [q for q in active if in_period(q.get("approved_at"))]
     if not periods[period]:
         months = sorted({report_month(q["approved_at"]) for q in approved})
-    eligible = {}
-    for q in approved:
-        missing = [i for i in items_by_quote.get(q["id"], []) if i.get("cost_unit") is None]
-        if missing and all(i.get("unit_price") is not None for i in missing):
-            eligible[q["id"]] = q.get("proposal") or q["id"]
-    # Reserve the control's position below the charts while reading its value first.
     dashboard = st.container()
-    confirmed = []
-    if eligible:
-        with st.expander("Estimar custos históricos"):
-            confirmed = st.multiselect(
-                "Propostas em que todos os itens sem custo foram vendidos com acréscimo de 15%",
-                list(eligible), format_func=lambda key: f"Proposta {eligible[key]}",
-                help="Estimativa para esta consulta. Confirme o preço unitário original antes do desconto. Para guardar o custo, edite a proposta no Histórico.",
-            )
-
     monthly = {month: {"sales": Decimal(0), "profit": Decimal(0), "pending": 0} for month in months}
     sales = equipment = labour = iva = Decimal(0)
     pending = 0
     for q in approved:
         items = items_by_quote.get(q["id"], [])
         totals = quote_totals(q, items)
-        # In legacy quotes a global discount may also reduce the installation.
-        installation = totals["net"] - totals["equipment_net"]
-        margin = equipment_profit(items, totals, q["id"] in confirmed)
+        agreement = agreements.get(q["id"], {})
+        material, _, _, _, margin, final, installation, _ = agreement_values(q, totals, agreement, [])
         row = monthly[report_month(q["approved_at"])]
-        row["sales"] += totals["net"]
-        row["profit"] += installation
-        sales += totals["net"]
-        labour += installation
-        iva += totals["iva"]
-        if margin is None:
-            pending += 1
-            row["pending"] += 1
-        else:
+        sales_value = totals["equipment_net"] + (installation if installation is not None else totals["net"]-totals["equipment_net"])
+        row["sales"] += sales_value
+        sales += sales_value
+        iva += totals["equipment_iva"] + (final-installation if final is not None else totals["install_iva"])
+        if installation is not None:
+            labour += installation
+            row["profit"] += installation
+        if margin is not None:
             equipment += margin
             row["profit"] += margin
+        if margin is None or installation is None:
+            pending += 1
+            row["pending"] += 1
 
     with dashboard:
         left, right = st.columns(2)
         with left:
-            kpi_card("Vendas aprovadas", money_eur(sales), f"Sem IVA · {len(approved)} projeto(s) no período", "sales", featured=True)
+            kpi_card("Vendas sem IVA", money_eur(sales), f"{len(approved)} projeto(s) · instalação pelo orçamento até guardar o acordo", "sales", featured=True)
         with right:
-            kpi_card("Lucro bruto estimado", "Por apurar" if pending else money_eur(equipment + labour),
-                     f"Equipamentos: {('por apurar' if pending else money_eur(equipment))} · Mão de obra: {money_eur(labour)}", "profit")
+            kpi_card("Ganho comercial", "Por apurar" if pending else money_eur(equipment + labour),
+                     f"Apurado · Equipamentos {money_eur(equipment)} · Instalação sem IVA {money_eur(labour)}", "profit")
         if pending:
-            st.caption(f"Falta apurar o lucro dos equipamentos em {pending} proposta(s). Consulte os custos no Histórico.")
-        if confirmed:
-            st.caption(f"Custos estimados com acréscimo de 15% em {len(confirmed)} proposta(s).")
+            st.caption(f"{pending} proposta(s) com fechamento, custo ou acordo de instalação por completar no Histórico.")
         left, right = st.columns([1.6, 1])
         with left:
-            st.markdown("#### Vendas e lucro por mês")
+            st.markdown("#### Vendas e ganho comercial por mês")
             rows = []
             for month, row in monthly.items():
-                for label, value in [("Vendas", row["sales"]), ("Lucro", None if row["pending"] else row["profit"])]:
+                for label, value in [("Vendas", row["sales"]), ("Ganho", None if row["pending"] else row["profit"])]:
                     rows.append({"Mês": month, "Indicador": label, "Valor": float(value) if value is not None else None,
                                  "Montante": money_eur(value) if value is not None else "Por apurar"})
             if rows:
@@ -970,26 +1065,26 @@ def render_dashboard():
                     "height": 225, "mark": {"type": "bar", "cornerRadiusEnd": 3},
                     "encoding": {"x": {"field": "Mês", "type": "ordinal", "title": None},
                                  "xOffset": {"field": "Indicador", "type": "nominal"},
-                                 "y": {"field": "Valor", "type": "quantitative", "title": "€ sem IVA"},
-                                 "color": {"field": "Indicador", "type": "nominal", "scale": {"domain": ["Vendas", "Lucro"], "range": ["#ff913d", "#45d8ac"]}},
+                                 "y": {"field": "Valor", "type": "quantitative", "title": "€"},
+                                 "color": {"field": "Indicador", "type": "nominal", "scale": {"domain": ["Vendas", "Ganho"], "range": ["#ff913d", "#45d8ac"]}},
                                  "tooltip": [{"field": field, "type": "nominal"} for field in ("Mês", "Indicador", "Montante")]}},
                     use_container_width=True)
                 incomplete = [m for m, row in monthly.items() if row["pending"]]
                 if incomplete:
-                    st.caption("Lucro por apurar em " + ", ".join(incomplete) + ".")
+                    st.caption( "Ganho por apurar em " + ", ".join(incomplete) + ".")
             else:
                 st.caption("Sem vendas aprovadas no período.")
         with right:
-            st.markdown("#### Origem do lucro")
+            st.markdown("#### Origem do ganho apurado")
             origin = []
-            for label, value in [("Equipamentos", None if pending else equipment), ("Mão de obra", labour)]:
+            for label, value in [("Equipamentos", equipment), ("Mão de obra", labour)]:
                 origin.append({"Origem": label, "Valor": float(value) if value is not None else None,
                                "Montante": money_eur(value) if value is not None else "Por apurar"})
             st.vega_lite_chart(pd.DataFrame(origin), {
                 "height": 110, "encoding": {"y": {"field": "Origem", "type": "nominal", "title": None}},
                 "layer": [
                     {"mark": {"type": "bar", "color": "#ff913d", "size": 16}, "encoding": {
-                        "x": {"field": "Valor", "type": "quantitative", "title": "€ sem IVA"},
+                        "x": {"field": "Valor", "type": "quantitative", "title": "€"},
                         "tooltip": [{"field": "Montante", "type": "nominal"}]}},
                 ]}, use_container_width=True)
             for part in origin:
@@ -1003,10 +1098,21 @@ def render_dashboard():
             paid_by_quote[key] = paid_by_quote.get(key, Decimal(0)) + amount
             if in_period(p.get("received_at")):
                 received += amount
-        balance = sum((max(Decimal(0), cents(q.get("total")) - paid_by_quote.get(q["id"], Decimal(0))) for q in active), Decimal(0))
+        balance = Decimal(0)
+        agreements_missing = 0
+        for q in active:
+            a = agreements.get(q["id"], {})
+            if a.get("install_total") is None:
+                agreements_missing += 1
+                continue
+            t = quote_totals(q, items_by_quote.get(q["id"], []))
+            material = agreement_values(q, t, a, [])[0]
+            balance += max(Decimal(0), material + cents(a["install_total"]) - paid_by_quote.get(q["id"], Decimal(0)))
+        if agreements_missing:
+            st.caption(f"Saldo parcial · {agreements_missing} projeto(s) aguardam o valor final da instalação.")
         left, right = st.columns(2)
         left.metric("Recebido no período", money_eur(received) if payments is not None else "Indisponível")
-        right.metric("Por receber · todos os projetos ativos", money_eur(balance) if payments is not None else "Indisponível")
+        right.metric("Por receber · projetos com valor acordado", money_eur(balance) if payments is not None else "Indisponível")
         with st.expander("Ver detalhes"):
             st.write("IVA das vendas aprovadas", money_eur(iva))
             billed = sum((cents(q.get("total")) for q in quotes if in_period(q.get("invoiced_at"))), Decimal(0))
@@ -1717,13 +1823,20 @@ if page == "Utilizadores":
 # TAB 5: HISTÓRICO + ACOMPANHAMENTO DOS PROJETOS
 if page == "Histórico e Requisições":
     st.markdown('<div class="sx-heading">Histórico e Requisições</div><div class="sx-subtitle">Aprovação, instalação, faturação, pagamentos e requisições de material.</div>',unsafe_allow_html=True)
-    st.caption("Orçamentos anteriores à atualização começam em 'Em análise' e necessitam de classificação manual. Valores de custos históricos desconhecidos não são estimados.")
+    st.caption("Confirme o recebimento integral do material para fechar a proposta.")
     try:
         history_users=get_users()
     except Exception as users_error:
         history_users=[]
         st.warning("A lista de utilizadores não está disponível: "+str(users_error))
     try:
+        agreements = load_agreements()
+        history_payments = quote_payments()
+        if history_payments is None:
+            raise RuntimeError("Recebimentos indisponíveis. Verifique a migração e a ligação financeira.")
+        receipts = {}
+        for p in history_payments:
+            receipts.setdefault(p["quote_id"], []).append(p)
         quotes_list=fetch_all("quotes", "*,clients(id,name,address,postal,nif,phone,email)", "created_at", True)
     except Exception as e:
         st.error("Erro ao consultar histórico no Supabase: "+str(e))
@@ -1783,7 +1896,7 @@ if page == "Histórico e Requisições":
             "rejeitado": "red",
         }.get(qstatus, "orange")
         colored_status = f":{status_color}[**{label}**]"
-        with st.expander(f"Proposta {proposal} · {cname} · {colored_status} · {money_eur(q.get('total'))}"):
+        with st.expander(f"Proposta {proposal} · {cname} · {colored_status} · Orçamento original {money_eur(q.get('total'))}"):
             pill_class = "sx-tag installed" if qstatus == "instalado" else ("sx-tag" if qstatus == "aprovado" else ("sx-tag bad" if qstatus=="rejeitado" else "sx-tag warn"))
             st.markdown(f'<span class="{pill_class}">{html_escape(label)}</span>',unsafe_allow_html=True)
             st.write(f"**Cliente:** {cname}   |   **Criado:** {str(q.get('created_at') or '')[:10]}   |   **Estado:** {label}")
@@ -1794,37 +1907,29 @@ if page == "Histórico e Requisições":
                 st.error(f"Não foi possível carregar os artigos da proposta {proposal}: {exc}")
                 continue
             totals=quote_totals(q,quote_items)
-            a,b,c=st.columns(3)
-            with a:st.metric("Total da proposta",money_eur(q.get("total")))
-            with b:st.metric("Potência registada",f"{totals['kwp']:.2f} kWp")
-            with c:st.metric("Lucro bruto estimado",money_eur(totals['profit']) if totals['cost_known'] else "Por completar")
-            st.divider()
-            st.markdown("**1. Gestão comercial e execução**")
-            with st.form(f"sx_status_form_{qid}"):
-                new_status=st.selectbox("Estado do projeto",options=list(STATUS_LABELS),index=list(STATUS_LABELS).index(qstatus) if qstatus in STATUS_LABELS else 0,
-                    format_func=lambda k:STATUS_LABELS[k],key=f"sx_status_input_{qid}")
-                st.caption("Aprovar regista a data de aprovação; instalar regista a data de conclusão.")
-                submit_status=st.form_submit_button("Guardar estado do projeto", type="primary")
-            if submit_status:
-                try:
-                    now=datetime.now().isoformat()
-                    update={"status":new_status}
-                    if new_status in ("aprovado","instalado") and (qstatus not in ("aprovado","instalado") or not q.get("approved_at")):
-                        update["approved_at"]=now
-                    if new_status=="instalado" and (qstatus!="instalado" or not q.get("installed_at")):
-                        update["installed_at"]=now
-                    if new_status not in ("aprovado","instalado"):
-                        update["approved_at"]=None
-                        update["installed_at"]=None
-                    elif new_status=="aprovado":
-                        update["installed_at"]=None
-                    supabase.table("quotes").update(update).eq("id",qid).execute()
-                    st.success("Estado atualizado no Supabase")
-                    st.rerun()
-                except Exception as exc:
-                    st.error("Erro ao guardar estado: "+str(exc))
-
-            st.markdown("**2. Faturação e custos**")
+            agreement = agreements.get(qid, {})
+            history_finance(q, totals, agreement, receipts.get(qid, []))
+            st.caption(f"Orçamento original · {money_eur(q.get('total'))} · {totals['kwp']:.2f} kWp")
+            if qstatus == "aprovado" and agreement.get("closed_on"):
+                with st.form(f"install_{qid}"):
+                    installed_day = st.date_input("Data de conclusão da instalação", max_value=datetime.now().date())
+                    if st.form_submit_button("Marcar como instalado"):
+                        try:
+                            result = supabase.table("quotes").update({"status":"instalado","installed_at":installed_day.isoformat()}).eq("id",qid).eq("status","aprovado").execute()
+                            if not result.data:
+                                raise ValueError("Estado alterado. Atualize a página.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(str(exc))
+            elif qstatus in ("em_analise","rejeitado"):
+                target = "em_analise" if qstatus=="rejeitado" else "rejeitado"
+                if st.button("Reabrir proposta" if qstatus=="rejeitado" else "Marcar como rejeitada", key=f"reject_{qid}"):
+                    try:
+                        supabase.table("quotes").update({"status":target}).eq("id",qid).eq("status",qstatus).execute()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+            st.markdown("**Faturação e custos**")
             with st.form(f"sx_invoice_form_{qid}"):
                 inv_number=st.text_input("Número da fatura (se emitida)",value=q.get("invoice_number") or "",key=f"sx_invoice_nr_{qid}")
                 inv_date=st.date_input("Data de faturação",value=(dttm(q.get("invoiced_at")).date() if dttm(q.get("invoiced_at")) else datetime.now().date()),key=f"sx_invoice_date_{qid}")
@@ -1869,184 +1974,8 @@ if page == "Histórico e Requisições":
                         st.rerun()
                     except Exception as exc:st.error("Erro ao guardar valores históricos: "+str(exc))
 
-            st.markdown("**3. Pagamentos recebidos**")
-            payment_notice_key = f"sx_payment_notice_{qid}"
-            last_payment_notice = st.session_state.pop(payment_notice_key, None)
-            if last_payment_notice:
-                st.success(last_payment_notice)
-            try:
-                pay_rows = (payments_db.table("quote_payments").select("*")
-                            .eq("quote_id", qid).order("received_at").execute().data or [])
-                pay_error = None
-            except Exception as exc:
-                pay_error = exc
-                pay_rows = []
-            total_paid = sum((cents(x.get("amount")) for x in pay_rows), Decimal("0"))
-            remaining = max(Decimal("0"), cents(q.get("total")) - total_paid)
-            if pay_error:
-                st.warning("Pagamentos indisponíveis. Confirme a chave de servidor do Streamlit e a migração. " + str(pay_error))
-            else:
-                u, v = st.columns(2)
-                with u:
-                    st.metric("Recebido", money_eur(total_paid))
-                with v:
-                    st.metric("Por receber (face à proposta original)", money_eur(remaining))
-                st.caption("O saldo acima compara recebimentos com o valor da proposta original; "
-                           "não indica necessariamente dívida quando o âmbito do serviço foi alterado.")
-                for p in pay_rows:
-                    st.caption(
-                        f"Registo #{p.get('id')} · {str(p.get('received_at') or '')[:10]} · "
-                        f"{PAYMENT_LABELS.get(p.get('method'), p.get('method'))} · "
-                        f"{money_eur(p.get('amount'))} · {p.get('note') or 'Sem observação'}"
-                    )
-
-                # Corrigir um lançamento indevido sem apagar o orçamento ou outros recebimentos.
-                if pay_rows:
-                    with st.expander("Corrigir um recebimento registado por engano", expanded=False):
-                        st.warning(
-                            "Esta opção elimina apenas um lançamento financeiro selecionado. "
-                            "Antes de corrigir um registo real, confirme o ID, o montante e "
-                            "a observação e guarde uma cópia da informação."
-                        )
-                        payment_map = {p["id"]: p for p in pay_rows if p.get("id") is not None}
-                        if payment_map:
-                            editor_version = st.session_state.get(f"sx_payment_delete_version_{qid}", 0)
-                            chosen_pid = st.selectbox(
-                                "Lançamento a eliminar",
-                                options=list(payment_map),
-                                format_func=lambda pid: (
-                                    f"#{pid} · {str(payment_map[pid].get('received_at') or '')[:10]} · "
-                                    f"{money_eur(payment_map[pid].get('amount'))} · "
-                                    f"{PAYMENT_LABELS.get(payment_map[pid].get('method'), payment_map[pid].get('method'))} · "
-                                    f"{str(payment_map[pid].get('note') or 'Sem observação')[:55]}"
-                                ),
-                                key=f"sx_payment_delete_select_{qid}_{editor_version}",
-                            )
-                            target = payment_map[chosen_pid]
-                            st.info(
-                                f"Será eliminado apenas o registo #{chosen_pid}, no valor de "
-                                f"{money_eur(target.get('amount'))}. Não altera os dados do orçamento."
-                            )
-                            ack = st.checkbox(
-                                "Confirmei que é um lançamento incorreto e que os restantes pagamentos estão certos.",
-                                key=f"sx_payment_delete_ack_{qid}_{editor_version}",
-                            )
-                            phrase = st.text_input(
-                                "Escreva ELIMINAR para confirmar",
-                                key=f"sx_payment_delete_phrase_{qid}_{editor_version}",
-                            )
-                            if st.button(
-                                "Eliminar apenas este recebimento",
-                                type="primary",
-                                disabled=not (ack and phrase == "ELIMINAR"),
-                                key=f"sx_payment_delete_button_{qid}_{editor_version}",
-                            ):
-                                try:
-                                    current = (payments_db.table("quote_payments")
-                                               .select("id,quote_id,amount,received_at,method,note")
-                                               .eq("id", chosen_pid).eq("quote_id", qid)
-                                               .execute().data or [])
-                                    if len(current) != 1:
-                                        raise RuntimeError("Registo alterado ou já eliminado. Recarregue a página.")
-                                    row_now = current[0]
-                                    for field in ("id", "quote_id", "received_at", "method", "note"):
-                                        if row_now.get(field) != target.get(field):
-                                            raise RuntimeError("O lançamento foi alterado. Reveja a seleção.")
-                                    if cents(row_now.get("amount")) != cents(target.get("amount")):
-                                        raise RuntimeError("O valor foi alterado. Reveja a seleção.")
-                                    payments_db.table("quote_payments").delete().eq("id", chosen_pid).eq("quote_id", qid).execute()
-                                    left = (payments_db.table("quote_payments").select("id")
-                                            .eq("id", chosen_pid).eq("quote_id", qid).limit(1).execute().data or [])
-                                    if left:
-                                        raise RuntimeError("O lançamento continua no Supabase. Nenhuma correção confirmada.")
-                                    st.session_state[f"sx_payment_delete_version_{qid}"] = editor_version + 1
-                                    st.session_state[payment_notice_key] = (
-                                        f"Registo #{chosen_pid} eliminado. Os restantes recebimentos foram preservados."
-                                    )
-                                    st.rerun()
-                                except Exception as exc:
-                                    st.error("Não foi possível corrigir o recebimento: " + str(exc))
-
-                pending_key = f"sx_pending_similar_payment_{qid}"
-                if qstatus not in ("aprovado", "instalado"):
-                    st.caption("Para registar recebimentos, primeiro marque o projeto como Aprovado.")
-                elif remaining > 0:
-                    with st.form(f"sx_pay_form_{qid}"):
-                        pc1, pc2, pc3 = st.columns([1, 1, 1])
-                        with pc1:
-                            paid_date = st.date_input(
-                                "Data do recebimento", value=datetime.now().date(), key=f"sx_pay_date_{qid}"
-                            )
-                        with pc2:
-                            paid_method = st.selectbox(
-                                "Método de pagamento", list(PAYMENT_LABELS),
-                                format_func=lambda m: PAYMENT_LABELS[m], key=f"sx_pay_type_{qid}"
-                            )
-                        with pc3:
-                            paid_amount = st.number_input(
-                                "Montante recebido (€)", min_value=0.01, value=float(remaining),
-                                step=10.0, key=f"sx_pay_amount_{qid}"
-                            )
-                        paid_note = st.text_input("Nota do pagamento (opcional)", key=f"sx_pay_note_{qid}")
-                        paid_submit = st.form_submit_button("Registar recebimento", type="primary")
-                    if paid_submit:
-                        amount_dec = cents(paid_amount)
-                        if amount_dec > remaining:
-                            st.error("O montante excede o saldo por receber no orçamento original.")
-                        else:
-                            payload = {
-                                "quote_id": qid, "amount": float(amount_dec),
-                                "received_at": paid_date.isoformat(), "method": paid_method,
-                                "note": paid_note.strip() or None,
-                            }
-                            similar = [p for p in pay_rows
-                                       if cents(p.get("amount")) == amount_dec
-                                       and str(p.get("received_at") or "")[:10] == paid_date.isoformat()
-                                       and p.get("method") == paid_method]
-                            if similar:
-                                # Não duplicar automaticamente pagamentos de mesmo valor/data/método.
-                                # Dois pagamentos iguais podem ser legítimos; exigir confirmação extra.
-                                st.session_state[pending_key] = payload
-                                st.rerun()
-                            else:
-                                try:
-                                    payments_db.table("quote_payments").insert(payload).execute()
-                                    st.session_state[payment_notice_key] = "Recebimento registado no Supabase."
-                                    st.rerun()
-                                except Exception as exc:
-                                    st.error("Erro ao registar pagamento: " + str(exc))
-
-                pending_similar = st.session_state.get(pending_key)
-                if pending_similar:
-                    st.warning(
-                        f"Já existe um pagamento de {money_eur(pending_similar['amount'])}, "
-                        f"em {pending_similar['received_at']}, pelo mesmo método. "
-                        "Confirme se é realmente um SEGUNDO pagamento antes de o gravar."
-                    )
-                    b1, b2 = st.columns(2)
-                    with b1:
-                        if st.button("Sim, é um segundo pagamento diferente", type="primary",
-                                     key=f"sx_pay_similar_confirm_{qid}"):
-                            try:
-                                rows_now = (payments_db.table("quote_payments")
-                                            .select("amount").eq("quote_id", qid).execute().data or [])
-                                received_now = sum((cents(p.get("amount")) for p in rows_now), Decimal("0"))
-                                left_now = max(Decimal("0"), cents(q.get("total")) - received_now)
-                                if cents(pending_similar["amount"]) > left_now:
-                                    raise RuntimeError("O saldo mudou desde o formulário; reveja os valores.")
-                                payments_db.table("quote_payments").insert(pending_similar).execute()
-                                st.session_state.pop(pending_key, None)
-                                st.session_state[payment_notice_key] = "Segundo recebimento confirmado e registado."
-                                st.rerun()
-                            except Exception as exc:
-                                st.error("Não foi possível guardar: " + str(exc))
-                    with b2:
-                        if st.button("Cancelar lançamento repetido", key=f"sx_pay_similar_cancel_{qid}"):
-                            st.session_state.pop(pending_key, None)
-                            st.rerun()
-
             st.divider()
-            st.markdown("**4. Requisição de material**")
+            st.markdown("**Requisição de material**")
             selected_req=[]
             if quote_items:
                 for idx,it in enumerate(quote_items):
