@@ -963,7 +963,14 @@ def history_finance(q, totals, agreement, rows):
                 date1 = st.date_input("Primeiro vencimento", value=datetime.fromisoformat(agreement["due_first"]).date() if agreement.get("due_first") else today)
                 date2 = st.date_input("Segundo vencimento (plano 50% + 50%)", value=datetime.fromisoformat(agreement["due_last"]).date() if agreement.get("due_last") else max(date1,today))
                 if st.form_submit_button("Guardar acordo"):
-                    save("plan", total=str(cents(total)), rate=str(D(rate)/100), basis=basis, first=date1.isoformat(), last=date2.isoformat() if split!="Integral" else None)
+                    if rate == 0 and not basis.strip():
+                        st.error("IVA a 0%: preencha o fundamento fiscal aplicável ou reveja a taxa incluída no preço final.")
+                    elif split != "Integral" and date2 < date1:
+                        st.error("O segundo vencimento deve ser igual ou posterior ao primeiro.")
+                    elif cents(total) < paid_inst:
+                        st.error(f"O preço final deve cobrir os {money_eur(paid_inst)} já recebidos pela instalação.")
+                    else:
+                        save("plan", total=str(cents(total)), rate=str(D(rate)/100), basis=basis, first=date1.isoformat(), last=date2.isoformat() if split!="Integral" else None)
         if unpaid and not pending and (agreement.get("closed_on") or material==0):
             collect("instalment", "Marcar parcela como recebida", unpaid[0][1])
     if rows:
