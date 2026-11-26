@@ -872,104 +872,149 @@ def status_donut_card(state_counts):
     st.markdown(markup,unsafe_allow_html=True)
 
 
+def equipment_profit(items, totals, estimate=False):
+    cost = Decimal("0")
+    for item in items:
+        unit_cost = item.get("cost_unit")
+        if unit_cost is None:
+            if not estimate or item.get("unit_price") is None:
+                return None
+            unit_cost = cents(D(item["unit_price"]) / Decimal("1.15"))
+        cost += D(unit_cost) * D(item.get("qty"))
+    return cents(totals["equipment_net"] - cost)
+
+
 def render_dashboard():
-    st.markdown('<div class="sx-heading">Visão Geral</div><div class="sx-subtitle">Indicadores comerciais e financeiros reais, atualizados a partir do Supabase.</div>',unsafe_allow_html=True)
+    st.markdown('<div class="sx-heading">Visão Geral</div>', unsafe_allow_html=True)
     try:
-        clients = fetch_all("clients", "id,created_at", "id")
         quotes = fetch_all("quotes", "*", "id")
-        all_items = get_all_items()
-        all_payments = quote_payments()
+        items_by_quote = {}
+        for item in get_all_items():
+            items_by_quote.setdefault(item["quote_id"], []).append(item)
+        payments = quote_payments()
+        clients = fetch_all("clients", "id", "id")
     except Exception as exc:
-        st.error("Falha ao consultar os indicadores no Supabase: " + str(exc))
+        st.error("Falha ao consultar os indicadores: " + str(exc))
         return
 
-    mapped_items = {}
-    for it in all_items:
-        mapped_items.setdefault(it.get("quote_id"), []).append(it)
-    summaries = {q["id"]: quote_totals(q, mapped_items.get(q["id"],[])) for q in quotes}
-    month_list = month_range(12)
-    period = st.selectbox("Período dos indicadores", ["Este mês", "Últimos 6 meses", "Últimos 12 meses", "Todo o histórico"],index=1)
-    if period=="Este mês":
-        selected_months=set(month_list[-1:])
-    elif period=="Últimos 6 meses":
-        selected_months=set(month_list[-6:])
-    elif period=="Últimos 12 meses":
-        selected_months=set(month_list)
-    else:
-        selected_months=None
+    periods = {"Este mês": 1, "Últimos 6 meses": 6, "Últimos 12 meses": 12, "Todo o histórico": None}
+    period = st.selectbox("Período", list(periods), index=1)
+    months = month_range(periods[period]) if periods[period] else []
+    def in_period(value):
+        month = report_month(value)
+        return bool(month and (not periods[period] or month in months))
 
-    in_period=lambda value: selected_months is None or report_month(value) in selected_months
-    approved=[q for q in quotes if q.get("status") in ("aprovado","instalado") and q.get("approved_at") and in_period(q.get("approved_at"))]
-    installed=[q for q in quotes if q.get("status")=="instalado" and q.get("installed_at") and in_period(q.get("installed_at"))]
-    new_clients=[c for c in clients if c.get("created_at") and in_period(c.get("created_at"))]
-    missing_client_dates=sum(1 for c in clients if not c.get("created_at"))
-    # Crescimento comparado com o período imediatamente anterior, quando possível.
-    if selected_months:
-        count_months=len(selected_months)
-        last_idx=datetime.now().year*12+datetime.now().month-1
-        previous_months=set()
-        for step in range(count_months, count_months*2):
-            idx=last_idx-step
-            previous_months.add(f"{idx//12:04d}-{idx%12+1:02d}")
-        previous_clients=sum(report_month(c.get("created_at")) in previous_months for c in clients)
-        variation=len(new_clients)-previous_clients
-        client_detail=f"{len(new_clients)} novos · {variation:+d} vs período anterior"
-    else:
-        client_detail=f"{len(new_clients)} novos com data conhecida"
-    sales_net=sum((summaries[q["id"]]["net"] for q in approved),Decimal("0"))
-    iva=sum((summaries[q["id"]]["iva"] for q in approved),Decimal("0"))
-    project_kwp=sum((summaries[q["id"]]["kwp"] for q in approved),Decimal("0"))
-    installed_kwp=sum((summaries[q["id"]]["kwp"] for q in installed),Decimal("0"))
-    profits=[summaries[q["id"]]["profit"] for q in approved if summaries[q["id"]]["cost_known"]]
-    n_unknown=sum(not summaries[q["id"]]["cost_known"] for q in approved)
-    profit=sum(profits,Decimal("0"))
+    active = [q for q in quotes if q.get("status") in ("aprovado", "instalado")]
+    approved = [q for q in active if in_period(q.get("approved_at"))]
+    if not periods[period]:
+        months = sorted({report_month(q["approved_at"]) for q in approved})
+    eligible = {}
+    for q in approved:
+        missing = [i for i in items_by_quote.get(q["id"], []) if i.get("cost_unit") is None]
+        if missing and all(i.get("unit_price") is not None for i in missing):
+            eligible[q["id"]] = q.get("proposal") or q["id"]
+    # Reserve the control's position below the charts while reading its value first.
+    dashboard = st.container()
+    confirmed = []
+    if eligible:
+        with st.expander("Estimar custos históricos"):
+            confirmed = st.multiselect(
+                "Propostas em que todos os itens sem custo foram vendidos com acréscimo de 15%",
+                list(eligible), format_func=lambda key: f"Proposta {eligible[key]}",
+                help="Estimativa para esta consulta. Confirme o preço unitário original antes do desconto. Para guardar o custo, edite a proposta no Histórico.",
+            )
 
-    st.markdown('<div class="sx-section">Resumo comercial</div>',unsafe_allow_html=True)
-    dashboard_cards = [
-        kpi_card_html("Vendas aprovadas (sem IVA)", money_eur(sales_net), "Não são recebimentos", "sales", featured=True),
-        kpi_card_html("Projetos aprovados", str(len(approved)), "Aprovados no período", "approved"),
-        kpi_card_html("Clientes cadastrados", str(len(clients)), client_detail, "clients"),
-        kpi_card_html("Potência fotovoltaica aprovada", f"{project_kwp:,.2f} kWp".replace(",","X").replace(".",",").replace("X","."), f"Instalados no período: {installed_kwp:.2f} kWp", "solar"),
-        kpi_card_html("IVA das propostas aprovadas", money_eur(iva), "Estimativa; não é IVA a pagar", "tax"),
-        kpi_card_html("Lucro bruto estimado", money_eur(profit) if profits else "—", (f"{n_unknown} proposta(s) sem custos históricos" if n_unknown else "Custos diretos deduzidos"), "profit"),
-    ]
-    render_kpi_grid(dashboard_cards)
+    monthly = {month: {"sales": Decimal(0), "profit": Decimal(0), "pending": 0} for month in months}
+    sales = equipment = labour = iva = Decimal(0)
+    pending = 0
+    for q in approved:
+        items = items_by_quote.get(q["id"], [])
+        totals = quote_totals(q, items)
+        # In legacy quotes a global discount may also reduce the installation.
+        installation = totals["net"] - totals["equipment_net"]
+        margin = equipment_profit(items, totals, q["id"] in confirmed)
+        row = monthly[report_month(q["approved_at"])]
+        row["sales"] += totals["net"]
+        row["profit"] += installation
+        sales += totals["net"]
+        labour += installation
+        iva += totals["iva"]
+        if margin is None:
+            pending += 1
+            row["pending"] += 1
+        else:
+            equipment += margin
+            row["profit"] += margin
 
-    st.markdown('<div class="sx-section">Evolução e distribuição</div>',unsafe_allow_html=True)
-    if selected_months is None:
-        months=sorted({report_month(q.get("approved_at")) for q in quotes if report_month(q.get("approved_at"))} | {report_month(c.get("created_at")) for c in clients if report_month(c.get("created_at"))})
-        if not months:months=month_list
-    else:months=[m for m in month_list if m in selected_months]
-    revenue_by_month={m:0.0 for m in months}
-    for q in quotes:
-        m=report_month(q.get("approved_at"))
-        if q.get("status") in ("aprovado","instalado") and m in revenue_by_month:
-            revenue_by_month[m]+=float(summaries[q["id"]]["net"])
-    state_counts={status:sum(q.get("status", "em_analise")==status for q in quotes) for status in STATUS_LABELS}
-    chart_left,chart_right=st.columns([1.68,1],gap="large")
-    with chart_left:
-        sales_trend_card(months,revenue_by_month)
-    with chart_right:
-        status_donut_card(state_counts)
-
-    st.markdown('<div class="sx-section">Fluxo de caixa e execução</div>',unsafe_allow_html=True)
-    paid=Decimal("0")
-    if all_payments is not None:
-        paid=sum((cents(p.get("amount")) for p in all_payments if in_period(p.get("received_at"))),Decimal("0"))
-    billed=sum((cents(q.get("total")) for q in quotes if q.get("invoiced_at") and in_period(q.get("invoiced_at"))),Decimal("0"))
-    open_balance=sum((max(Decimal("0"),cents(q.get("total"))-sum((cents(p.get("amount")) for p in (all_payments or []) if p.get("quote_id")==q["id"]),Decimal("0"))) for q in quotes if q.get("status") in ("aprovado","instalado")),Decimal("0"))
-    render_flow_grid([
-        flow_metric_html("Pagamentos registados no período", money_eur(paid) if all_payments is not None else "Indisponível", "Recebimentos efetivos já registados"),
-        flow_metric_html("Orçamentos faturados no período", money_eur(billed), "Valores com fatura emitida"),
-        flow_metric_html("Saldo por receber (projetos ativos)", money_eur(open_balance) if all_payments is not None else "Indisponível", "Diferença entre propostas ativas e pagamentos"),
-    ])
-    if all_payments is None:
-        st.warning("A tabela quote_payments não está acessível. Configure SUPABASE_SERVICE_ROLE_KEY nos Secrets do Streamlit e confirme a migração SQL.")
-    if n_unknown:
-        st.info(f"{n_unknown} orçamento(s) aprovado(s) têm custos unitários históricos desconhecidos. Não entraram no lucro apresentado; podem ser completados no Histórico.")
-    if missing_client_dates:
-        st.caption(f"{missing_client_dates} cliente(s) existentes antes da migração não têm data de cadastro conhecida; não são considerados no indicador de novos clientes.")
-    st.caption("IVA é estimado sobre propostas aprovadas. Vendas, faturação, recebimentos e lucro são indicadores diferentes. Não há dados telemétricos de inversores/baterias.")
+    with dashboard:
+        left, right = st.columns(2)
+        with left:
+            kpi_card("Vendas aprovadas", money_eur(sales), f"Sem IVA · {len(approved)} projeto(s) no período", "sales", featured=True)
+        with right:
+            kpi_card("Lucro bruto estimado", "Por apurar" if pending else money_eur(equipment + labour),
+                     f"Equipamentos: {('por apurar' if pending else money_eur(equipment))} · Mão de obra: {money_eur(labour)}", "profit")
+        if pending:
+            st.caption(f"Falta apurar o lucro dos equipamentos em {pending} proposta(s). Consulte os custos no Histórico.")
+        if confirmed:
+            st.caption(f"Custos estimados com acréscimo de 15% em {len(confirmed)} proposta(s).")
+        left, right = st.columns([1.6, 1])
+        with left:
+            st.markdown("#### Vendas e lucro por mês")
+            rows = []
+            for month, row in monthly.items():
+                for label, value in [("Vendas", row["sales"]), ("Lucro", None if row["pending"] else row["profit"])]:
+                    rows.append({"Mês": month, "Indicador": label, "Valor": float(value) if value is not None else None,
+                                 "Montante": money_eur(value) if value is not None else "Por apurar"})
+            if rows:
+                st.vega_lite_chart(pd.DataFrame(rows), {
+                    "height": 225, "mark": {"type": "bar", "cornerRadiusEnd": 3},
+                    "encoding": {"x": {"field": "Mês", "type": "ordinal", "title": None},
+                                 "xOffset": {"field": "Indicador", "type": "nominal"},
+                                 "y": {"field": "Valor", "type": "quantitative", "title": "€ sem IVA"},
+                                 "color": {"field": "Indicador", "type": "nominal", "scale": {"domain": ["Vendas", "Lucro"], "range": ["#ff913d", "#45d8ac"]}},
+                                 "tooltip": [{"field": field, "type": "nominal"} for field in ("Mês", "Indicador", "Montante")]}},
+                    use_container_width=True)
+                incomplete = [m for m, row in monthly.items() if row["pending"]]
+                if incomplete:
+                    st.caption("Lucro por apurar em " + ", ".join(incomplete) + ".")
+            else:
+                st.caption("Sem vendas aprovadas no período.")
+        with right:
+            st.markdown("#### Origem do lucro")
+            origin = []
+            for label, value in [("Equipamentos", None if pending else equipment), ("Mão de obra", labour)]:
+                origin.append({"Origem": label, "Valor": float(value) if value is not None else None,
+                               "Montante": money_eur(value) if value is not None else "Por apurar"})
+            st.vega_lite_chart(pd.DataFrame(origin), {
+                "height": 110, "encoding": {"y": {"field": "Origem", "type": "nominal", "title": None}},
+                "layer": [
+                    {"mark": {"type": "bar", "color": "#ff913d", "size": 16}, "encoding": {
+                        "x": {"field": "Valor", "type": "quantitative", "title": "€ sem IVA"},
+                        "tooltip": [{"field": "Montante", "type": "nominal"}]}},
+                ]}, use_container_width=True)
+            for part in origin:
+                st.caption(f"{part['Origem']} · {part['Montante']}")
+        st.markdown("#### Pagamentos")
+        paid_by_quote = {}
+        received = Decimal(0)
+        for p in payments or []:
+            amount = cents(p.get("amount"))
+            key = p.get("quote_id")
+            paid_by_quote[key] = paid_by_quote.get(key, Decimal(0)) + amount
+            if in_period(p.get("received_at")):
+                received += amount
+        balance = sum((max(Decimal(0), cents(q.get("total")) - paid_by_quote.get(q["id"], Decimal(0))) for q in active), Decimal(0))
+        left, right = st.columns(2)
+        left.metric("Recebido no período", money_eur(received) if payments is not None else "Indisponível")
+        right.metric("Por receber · todos os projetos ativos", money_eur(balance) if payments is not None else "Indisponível")
+        with st.expander("Ver detalhes"):
+            st.write("IVA das vendas aprovadas", money_eur(iva))
+            billed = sum((cents(q.get("total")) for q in quotes if in_period(q.get("invoiced_at"))), Decimal(0))
+            st.write("Faturado no período", money_eur(billed))
+            installed = [q for q in active if q.get("status") == "instalado" and in_period(q.get("installed_at"))]
+            kwp = sum((quote_totals(q, items_by_quote.get(q["id"], []))["kwp"] for q in installed), Decimal(0))
+            st.write("Potência instalada no período", f"{money(kwp)} kWp")
+            st.write("Clientes cadastrados · total", len(clients))
 
 # Navegação lateral — mobile utiliza o recolhimento nativo do Streamlit.
 base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1683,6 +1728,9 @@ if page == "Histórico e Requisições":
     except Exception as e:
         st.error("Erro ao consultar histórico no Supabase: "+str(e))
         quotes_list=[]
+    with st.expander("Estado dos projetos · todo o histórico"):
+        status_donut_card({key: sum(q.get("status", "em_analise") == key for q in quotes_list)
+                           for key in STATUS_LABELS})
     filter_cols=st.columns([2,1])
     with filter_cols[0]:
         hist_query=st.text_input("Pesquisar proposta / cliente",placeholder="Número ou nome",key="sx_hist_search")
